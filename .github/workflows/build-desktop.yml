@@ -58,7 +58,9 @@ jobs:
   build-cli:
     name: Build the CLI release
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The packaging step below takes twenty minutes on its own and is
+    # retried, so the job needs more room than one attempt.
+    timeout-minutes: 120
     # The manual trigger builds the relay binary alone.
     if: github.event_name == 'repository_dispatch'
     steps:
@@ -110,14 +112,42 @@ jobs:
           fi
           zig version
 
+      # The install is the step that dies on a flaky network: a tarball
+      # download that closes mid-flight fails the whole job, and a release
+      # whose version is already cut cannot be cut again. The cache keeps
+      # what already arrived, so a retry costs a fraction of the first
+      # attempt.
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            echo "::warning::bun install failed (attempt $attempt of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::bun install failed three times"
+          exit 1
 
       - name: Build
         run: bun run build
 
+      # The packaging step installs the dependency tree for every platform
+      # it cross-compiles for, so it downloads far more than the install
+      # above does -- and it is the step that fails when the network does.
       - name: Package the CLI release
-        run: bun run package:cli -- --all-platforms
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bun run package:cli -- --all-platforms; then
+              exit 0
+            fi
+            echo "::warning::packaging the CLI release failed (attempt $attempt of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::packaging the CLI release failed three times"
+          exit 1
 
       # The part of the release this runner produced: the six platform
       # archives, the install scripts and the checksum manifest.
@@ -132,7 +162,9 @@ jobs:
   build-desktop:
     name: Build the desktop release (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # The install and the packaging step are both retried, so the job needs
+    # more room than one attempt.
+    timeout-minutes: 120
     # The manual trigger builds the relay binary alone.
     if: github.event_name == 'repository_dispatch'
     strategy:
@@ -182,8 +214,30 @@ jobs:
           fi
           echo "==> Building the desktop artifacts of $workspace_version"
 
+      # `canvas` -- the native module behind the image worker -- installs by
+      # downloading a prebuilt binary, and falls back to compiling from
+      # source when that download times out. The fallback needs cairo and
+      # pango, which the runner image does not carry: without them the
+      # fallback fails, so one network hiccup would fail the install and
+      # with it the whole release.
+      - name: Install the native build dependencies (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          brew install cairo pango || echo "::warning::cairo and pango could not be installed; the prebuilt canvas binary has to be downloadable"
+
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            echo "::warning::bun install failed (attempt $attempt of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::bun install failed three times"
+          exit 1
 
       - name: Build
         run: bun run build
@@ -192,8 +246,21 @@ jobs:
       # macOS and a Windows artifact only on Windows. `package:desktop` runs
       # electron-builder and gives the artifacts the names the release
       # namespace uses.
+      # electron-builder downloads the Electron runtime, so this step is
+      # network-bound too -- it is retried for the same reason the install
+      # above is.
       - name: Package the desktop app
-        run: bun run package:desktop -- --target=${{ matrix.target }}
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bun run package:desktop -- --target=${{ matrix.target }}; then
+              exit 0
+            fi
+            echo "::warning::packaging the desktop app failed (attempt $attempt of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::packaging the desktop app failed three times"
+          exit 1
 
       # The staging directory holds the files this runner produced, under the
       # names the build gave them, plus the checksum manifest for them.
@@ -441,7 +508,8 @@ jobs:
   publish:
     name: Publish the release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The upload is a few hundred megabytes, and it is retried.
+    timeout-minutes: 60
     needs: [build-cli, build-desktop]
     # The manual trigger builds the relay binary alone; there is no release
     # to publish in that case.
@@ -527,8 +595,22 @@ jobs:
           if [ -f "$tree/release-notes.md" ]; then
             notes_args=(--notes-file "$tree/release-notes.md")
           fi
-          gh release create "v$VERSION" "$tree"/* \
-            --repo "$RELEASE_REPOSITORY" \
-            --title "Coda $VERSION" \
-            "${notes_args[@]}"
-          echo "==> Published v$VERSION"
+          # The upload is a few hundred megabytes, so it is the one step
+          # here that can fail on a flaky network. A failed upload can leave
+          # a partial release behind: the next attempt would then fail on
+          # "already exists", so the partial one is removed first. The tag
+          # is not touched -- it is the version, and the version stands.
+          for attempt in 1 2 3; do
+            if gh release create "v$VERSION" "$tree"/* \
+              --repo "$RELEASE_REPOSITORY" \
+              --title "Coda $VERSION" \
+              "${notes_args[@]}"; then
+              echo "==> Published v$VERSION"
+              exit 0
+            fi
+            echo "::warning::publishing the release failed (attempt $attempt of 3)"
+            gh release delete "v$VERSION" --repo "$RELEASE_REPOSITORY" --yes || true
+            sleep $((attempt * 20))
+          done
+          echo "::error::publishing the release failed three times"
+          exit 1

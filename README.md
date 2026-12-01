@@ -22,20 +22,22 @@ it, and publishes the resulting binaries.
 ```
 private repository                    this repository
 ──────────────────                    ───────────────
-release.yml (manual)
-  ├─ build the CLI archives ────────▶ (stays in the private repository)
+bun run deploy
+  ├─ bump the version, commit, tag ─▶ git push origin v<version>
   ├─ POST /dispatches ─────────────▶ build-desktop.yml
   │     {ref, version}                 ├─ checkout the private source
-  │                                    ├─ build the desktop app
-  │                                    └─ publish desktop-<os>-v<version>
-  ├─ download each platform release ◀─┘
-  ├─ merge the CLI archives and the desktop artifacts into one tree
-  └─ publish the tree to the release host
+  │                                    ├─ build the CLI archives (6 platforms)
+  │                                    ├─ build the desktop app (3 platforms)
+  │                                    ├─ build the relay binary
+  │                                    ├─ deploy the relay to the release host
+  │                                    └─ publish the merged tree as v<version>
 ```
 
-The credentials that can write to the release host stay in the private
-repository. The artifacts travel back to it as downloads; the host is only
-ever written to from there.
+The version is cut in the private repository and built here: the dispatch
+carries the tag, and the build publishes one release per version. The
+credentials that can write to the release host live here, in this repository's
+secrets -- the release host runs the relay binary this build just produced,
+so the release and the running service are the same bytes.
 
 ## Triggering it
 
@@ -49,6 +51,18 @@ gh api --method POST repos/xinggaoya/coda-build/dispatches \
   -f 'client_payload[ref]=main' \
   -f 'client_payload[version]=0.85.20'
 ```
+
+## Network steps are retried
+
+Every step that downloads something -- the dependency install, the CLI
+packaging (it installs the tree for six platforms), the electron-builder
+packaging and the release upload -- is attempted three times. A tarball
+download that closes mid-flight otherwise fails the whole release, and a
+release whose version is already cut cannot be cut again.
+
+The macOS runner also gets `cairo` and `pango`: `canvas` installs by
+downloading a prebuilt binary and falls back to compiling from source when
+that download times out, and the fallback needs those two.
 
 ## Security notes
 
