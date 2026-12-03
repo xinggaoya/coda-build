@@ -160,7 +160,7 @@ jobs:
           retention-days: 7
 
   build-desktop:
-    name: Build the desktop release (${{ matrix.os }})
+    name: Build the desktop release (${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
     # The install and the packaging step are both retried, so the job needs
     # more room than one attempt.
@@ -173,16 +173,42 @@ jobs:
       # there, and the failure is visible in the job that failed.
       fail-fast: false
       matrix:
+        # `part` names the job and the workflow artifact it uploads: two
+        # macOS rows produce two artifacts with different names, and the
+        # publish job collects them with `desktop-*`.
         include:
           - os: linux
+            part: linux
             target: linux
             runner: ubuntu-latest
           - os: windows
+            part: windows
             target: win
             runner: windows-latest
           - os: macos
+            part: macos
             target: mac
             runner: macos-latest
+            arch: arm64
+          # Intel Macs are a real audience: the CLI archive has carried an
+          # Intel one for a while, and the desktop app now does too -- an
+          # Intel Mac had nothing to install.
+          #
+          # The artifact is built on an Intel runner rather than cross-built
+          # from the Apple Silicon one: the app bundles the binaries the
+          # host's dependency tree installed (`@vscode/ripgrep` above all --
+          # its optional dependency carries one platform's binary), so a
+          # cross-built app would ship a search binary the target machine
+          # cannot run. `scripts/build-desktop.mjs` refuses that build.
+          #
+          # `macos-13` is retired and the `macos-14` Intel image went with it
+          # on 2026-11-02; `macos-15-intel` is the Intel image now. `latest`
+          # is arm64, so "Intel" has to be spelled out.
+          - os: macos
+            part: macos-x64
+            target: mac
+            runner: macos-15-intel
+            arch: x64
     steps:
       - name: Checkout the private source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -252,8 +278,15 @@ jobs:
       - name: Package the desktop app
         shell: bash
         run: |
+          # The architecture the artifact is built for. macOS publishes two
+          # of them, and electron-builder's file names do not say which one
+          # a disk image is, so the build is told.
+          arch_args=()
+          if [ -n "${{ matrix.arch }}" ]; then
+            arch_args=(--arch="${{ matrix.arch }}")
+          fi
           for attempt in 1 2 3; do
-            if bun run package:desktop -- --target=${{ matrix.target }}; then
+            if bun run package:desktop -- --target=${{ matrix.target }} "${arch_args[@]}"; then
               exit 0
             fi
             echo "::warning::packaging the desktop app failed (attempt $attempt of 3)"
@@ -320,7 +353,7 @@ jobs:
       - name: Upload the desktop part
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: desktop-${{ matrix.os }}
+          name: desktop-${{ matrix.part }}
           path: .artifacts/desktop
           if-no-files-found: error
           retention-days: 7
