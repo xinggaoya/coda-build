@@ -593,6 +593,12 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ github.event.client_payload.version }}
+          # The private half of the release signing key. The merged manifest
+          # is signed with it, and the installers verify the signature with the
+          # public half that ships inside them -- without this the release is
+          # built, published, and refused by every installer (they fail
+          # closed on a release nobody signed).
+          CODA_RELEASE_SIGNING_KEY: ${{ secrets.CODA_RELEASE_SIGNING_KEY }}
         run: |
           # The relay binaries go into the same tree, and the tree's one
           # checksum manifest covers them: a file nobody can verify is a
