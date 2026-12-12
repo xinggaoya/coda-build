@@ -249,6 +249,13 @@ jobs:
       - name: Install the native build dependencies (macOS)
         if: matrix.os == 'macos'
         shell: bash
+        # brew 的默认 auto-update 要打 GitHub API；共享 runner 的出口 IP 一撞限流，update 可以
+        # 挂上一个小时以上（0.86.13 两次卡死都在这一步）。formula 的瓶装包从 ghcr 下载，不走
+        # 这条限流路径：跳过 update、直接用镜像里预置的公式清单装。装失败保持原有的 warning
+        # 兜底——预编译的 canvas 二进制本来就不依赖这一步。
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install cairo pango || echo "::warning::cairo and pango could not be installed; the prebuilt canvas binary has to be downloadable"
 
