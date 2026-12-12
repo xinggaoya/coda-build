@@ -257,7 +257,17 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install cairo pango || echo "::warning::cairo and pango could not be installed; the prebuilt canvas binary has to be downloadable"
+          # 看门狗：15 分钟装不完就杀掉并降级为 warning——这一步只是 canvas
+          # 源码编译的后备依赖，绝不值得为它挂住整个发布。
+          brew install cairo pango &
+          BREW_PID=$!
+          ( sleep 900 && kill "$BREW_PID" 2>/dev/null ) &
+          WATCHDOG_PID=$!
+          if wait "$BREW_PID"; then RC=0; else RC=$?; fi
+          kill "$WATCHDOG_PID" 2>/dev/null || true
+          if [ "$RC" -ne 0 ]; then
+            echo "::warning::cairo and pango could not be installed; the prebuilt canvas binary has to be downloadable"
+          fi
 
       - name: Install dependencies
         shell: bash
