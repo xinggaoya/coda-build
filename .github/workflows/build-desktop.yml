@@ -309,7 +309,11 @@ jobs:
           fi
           case "$archive" in
             *.zip)
-              unzip -q -o "$archive" -d .artifacts/sidecar
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q -o "$archive" -d .artifacts/sidecar
+              else
+                powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$archive")' -DestinationPath '$(cygpath -w .artifacts/sidecar)' -Force"
+              fi
               ;;
             *)
               tar -xzf "$archive" -C .artifacts/sidecar
