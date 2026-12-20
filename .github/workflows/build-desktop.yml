@@ -50,19 +50,41 @@ permissions:
   contents: write
 
 jobs:
-  # The CLI archives are cross-compiled: Bun emits a target binary from any
-  # host, and the two sandbox runners have cross toolchains for the targets
-  # they serve. The toolchain is named here because the runner image does
-  # not carry it: zig cross-compiles every target, so one compiler covers
-  # the Linux arm64 runner and both Windows runners.
+  # The CLI archives are compiled ahead of time (`--aot`), one job per target
+  # on a runner of that platform: AOT can only emit machine code for the
+  # platform it runs on (`--aot can't cross-compile`). Each platform also
+  # builds its own kernel sandbox runner with the host compiler, so there is
+  # no cross toolchain step to prepare.
   build-cli:
-    name: Build the CLI release
-    runs-on: ubuntu-latest
-    # The packaging step below takes twenty minutes on its own and is
-    # retried, so the job needs more room than one attempt.
+    name: Build the CLI release (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    # The packaging step below takes a while and is retried, so the job needs
+    # more room than one attempt.
     timeout-minutes: 120
     # The manual trigger builds the relay binary alone.
     if: github.event_name == 'repository_dispatch'
+    strategy:
+      # One platform failing must not throw away the artifacts the other
+      # platforms already built: the failure is visible in the job that failed.
+      fail-fast: false
+      matrix:
+        # One native runner per target. The target names match
+        # `scripts/build-binaries.sh --platform <target>`: the script rejects
+        # a target that is not the host platform because AOT cannot
+        # cross-compile.
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: darwin-arm64
+            runner: macos-latest
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: windows-x64
+            runner: windows-latest
+          - target: windows-arm64
+            runner: windows-11-arm
     steps:
       # The full history, and the tags with it.
       #
@@ -89,28 +111,20 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Verify the requested version
         shell: bash
         env:
           REQUESTED_VERSION: ${{ github.event.client_payload.version }}
+          TARGET: ${{ matrix.target }}
         run: |
           workspace_version="$(node -p "require('./packages/coding-agent/package.json').version")"
           if [ "$REQUESTED_VERSION" != "$workspace_version" ]; then
             echo "::error::The requested version ($REQUESTED_VERSION) is not the version of the source ($workspace_version)."
             exit 1
           fi
-          echo "==> Building the CLI release of $workspace_version"
-
-      - name: Install the cross toolchains
-        shell: bash
-        run: |
-          sudo apt-get update
-          if ! command -v zig >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends zig || bun add --global @ziglang/cli
-          fi
-          zig version
+          echo "==> Building the CLI release of $workspace_version for $TARGET on $(node -p "process.platform + '-' + process.arch")"
 
       # The install is the step that dies on a flaky network: a tarball
       # download that closes mid-flight fails the whole job, and a release
@@ -133,14 +147,15 @@ jobs:
       - name: Build
         run: bun run build
 
-      # The packaging step installs the dependency tree for every platform
-      # it cross-compiles for, so it downloads far more than the install
-      # above does -- and it is the step that fails when the network does.
+      # The compile itself is local (AOT + embedded assets); the retry is kept
+      # for transient failures in the packaging step.
       - name: Package the CLI release
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           for attempt in 1 2 3; do
-            if bun run package:cli -- --all-platforms; then
+            if bun run package:cli -- --platform "$TARGET" --skip-install --skip-build; then
               exit 0
             fi
             echo "::warning::packaging the CLI release failed (attempt $attempt of 3)"
@@ -149,12 +164,12 @@ jobs:
           echo "::error::packaging the CLI release failed three times"
           exit 1
 
-      # The part of the release this runner produced: the six platform
-      # archives, the install scripts and the checksum manifest.
+      # The part of the release this runner produced: one platform archive,
+      # the install scripts, the release notes and the checksum manifest.
       - name: Upload the CLI part
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cli
+          name: cli-${{ matrix.target }}
           path: .artifacts/remote-server/${{ github.event.client_payload.version }}
           if-no-files-found: error
           retention-days: 7
@@ -226,7 +241,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Verify the requested version
         shell: bash
@@ -590,10 +605,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Download the CLI part
+      - name: Download the CLI parts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: cli
+          pattern: cli-*
           path: .artifacts/parts/cli
 
       - name: Download the desktop parts
