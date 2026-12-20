@@ -28,7 +28,7 @@ bun run deploy
   ├─ POST /dispatches ─────────────▶ build-desktop.yml
   │     {ref, version}                 ├─ checkout the private source
   │                                    ├─ build the CLI archives (6 native runners, AOT)
-  │                                    ├─ build the desktop app (4 platform rows)
+  │                                    ├─ build the desktop app (4 platform rows, Tauri + CLI sidecar)
   │                                    ├─ build the relay binary
   │                                    ├─ deploy the relay to the release host
   │                                    └─ publish the merged tree as v<version>
@@ -44,6 +44,13 @@ kernel sandbox runner with the host C compiler or MSVC (no zig or cross
 toolchain is installed), uploads `cli-<target>`, and the publish job merges the
 six parts. The Windows arm64 runner needs the ARM64 Visual Studio toolchain
 that ships in the `windows-11-arm` image.
+
+The desktop app is a Tauri v2 Rust shell plus the Bun AOT sidecar. Each
+`build-desktop` row depends on `build-cli`, downloads the matching
+`cli-<target>` archive and extracts its `coda` binary as
+`--sidecar=<path>`; the Rust shell is then built natively with Rust 1.99.1
+(plus WebKitGTK/GTK dev packages on Linux) and bundled as the same release
+names the updater expects.
 
 The version is cut in the private repository and built here: the dispatch
 carries the tag, and the build publishes one release per version. The
@@ -67,15 +74,12 @@ gh api --method POST repos/xinggaoya/coda-build/dispatches \
 ## Network steps are retried
 
 Every step that downloads something -- the dependency install, the packaging
-steps and the electron-builder / release upload -- is attempted three times. A
-tarball download that closes mid-flight otherwise fails the whole release, and
-a release whose version is already cut cannot be cut again. CLI packaging is
-now a host-only AOT compile (no cross-target dependency download), but its
-step keeps the same retry wrapper.
-
-The macOS runner also gets `cairo` and `pango`: `canvas` installs by
-downloading a prebuilt binary and falls back to compiling from source when
-that download times out, and the fallback needs those two.
+steps and the release upload -- is attempted three times. A tarball download
+that closes mid-flight otherwise fails the whole release, and a release whose
+version is already cut cannot be cut again. CLI packaging is now a host-only
+AOT compile (no cross-target dependency download), and the desktop job reuses
+that CLI artifact as its sidecar rather than compiling it a second time; both
+steps keep the same retry wrapper.
 
 ## Security notes
 

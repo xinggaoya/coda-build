@@ -177,6 +177,9 @@ jobs:
   build-desktop:
     name: Build the desktop release (${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
+    # The sidecar is the AOT CLI binary built by `build-cli`; wait for its
+    # platform artifact instead of compiling a second Bun binary here.
+    needs: [build-cli]
     # The install and the packaging step are both retried, so the job needs
     # more room than one attempt.
     timeout-minutes: 120
@@ -191,39 +194,41 @@ jobs:
         # `part` names the job and the workflow artifact it uploads: two
         # macOS rows produce two artifacts with different names, and the
         # publish job collects them with `desktop-*`.
+        #
+        # `cli_target` names the `cli-<target>` artifact built by `build-cli`
+        # on the same platform runner; the desktop bundle embeds that AOT
+        # binary as its Bun sidecar (`externalBin`).
         include:
           - os: linux
             part: linux
             target: linux
             runner: ubuntu-latest
+            cli_target: linux-x64
           - os: windows
             part: windows
             target: win
             runner: windows-latest
+            cli_target: windows-x64
           - os: macos
             part: macos
             target: mac
             runner: macos-latest
             arch: arm64
+            cli_target: darwin-arm64
           # Intel Macs are a real audience: the CLI archive has carried an
           # Intel one for a while, and the desktop app now does too -- an
           # Intel Mac had nothing to install.
           #
           # The artifact is built on an Intel runner rather than cross-built
-          # from the Apple Silicon one: the app bundles the binaries the
-          # host's dependency tree installed (`@vscode/ripgrep` above all --
-          # its optional dependency carries one platform's binary), so a
-          # cross-built app would ship a search binary the target machine
-          # cannot run. `scripts/build-desktop.mjs` refuses that build.
-          #
-          # `macos-13` is retired and the `macos-14` Intel image went with it
-          # on 2026-11-02; `macos-15-intel` is the Intel image now. `latest`
-          # is arm64, so "Intel" has to be spelled out.
+          # from the Apple Silicon one: Tauri does not cross-compile the
+          # shell, and the sidecar is AOT-compiled on its own platform.
+          # `scripts/build-desktop.mjs` refuses a host/target mismatch.
           - os: macos
             part: macos-x64
             target: mac
             runner: macos-15-intel
             arch: x64
+            cli_target: darwin-x64
     steps:
       - name: Checkout the private source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -243,6 +248,14 @@ jobs:
         with:
           bun-version: 1.5.0
 
+      # The Tauri shell is Rust; the channel is pinned in
+      # apps/desktop/src-tauri/rust-toolchain.toml to the same toolchain this
+      # action installs.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        with:
+          components: clippy, rustfmt
+
       - name: Verify the requested version
         shell: bash
         env:
@@ -255,42 +268,14 @@ jobs:
           fi
           echo "==> Building the desktop artifacts of $workspace_version"
 
-      # `canvas` -- the native module behind the image worker -- installs by
-      # downloading a prebuilt binary, and falls back to compiling from
-      # source when that download times out. The fallback needs cairo and
-      # pango, which the runner image does not carry: without them the
-      # fallback fails, so one network hiccup would fail the install and
-      # with it the whole release.
-      - name: Install the native build dependencies (macOS)
-        if: matrix.os == 'macos'
+      - name: Install Tauri build dependencies (Linux)
+        if: matrix.os == 'linux'
         shell: bash
-        # brew 的默认 auto-update 要打 GitHub API；共享 runner 的出口 IP 一撞限流，update 可以
-        # 挂上一个小时以上（0.86.13 两次卡死都在这一步）。formula 的瓶装包从 ghcr 下载，不走
-        # 这条限流路径：跳过 update、直接用镜像里预置的公式清单装。装失败保持原有的 warning
-        # 兜底——预编译的 canvas 二进制本来就不依赖这一步。
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          # 看门狗：15 分钟装不完就杀掉 brew、降级为 warning——这一步只是
-          # canvas 源码编译的后备依赖，绝不值得为它挂住整个发布。
-          #
-          # 让步骤挂住的从来不是 brew 本身，而是**日志管道**：brew 的下载子进程
-          # 继承步骤的 stdout/stderr，GitHub 要等管道上所有进程退出才算步骤结束。
-          # 所以 brew 与看门狗的输出全部改道（文件 / /dev/null）：管道上只剩脚本
-          # 自己，杀掉 brew 的 PID，步骤立刻结束。macOS 的 bash 3.2 无 TTY 时
-          # `set -m` 被忽略、也没有 setsid，进程组方案在它上面走不通。
-          LOG="$(mktemp)"
-          brew install cairo pango >"$LOG" 2>&1 &
-          BREW_PID=$!
-          ( sleep 900 && kill "$BREW_PID" 2>/dev/null ) >/dev/null 2>&1 &
-          WATCHDOG_PID=$!
-          if wait "$BREW_PID"; then RC=0; else RC=$?; fi
-          kill "$WATCHDOG_PID" 2>/dev/null || true
-          if [ "$RC" -ne 0 ]; then
-            tail -20 "$LOG" || true
-            echo "::warning::cairo and pango could not be installed; the prebuilt canvas binary has to be downloadable"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Install dependencies
         shell: bash
@@ -305,28 +290,57 @@ jobs:
           echo "::error::bun install failed three times"
           exit 1
 
-      - name: Build
-        run: bun run build
+      - name: Download the CLI sidecar part
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cli-${{ matrix.cli_target }}
+          path: .artifacts/cli-part
 
-      # The desktop app is Electron: a macOS artifact can only be built on
-      # macOS and a Windows artifact only on Windows. `package:desktop` runs
-      # electron-builder and gives the artifacts the names the release
-      # namespace uses.
-      # electron-builder downloads the Electron runtime, so this step is
-      # network-bound too -- it is retried for the same reason the install
-      # above is.
-      - name: Package the desktop app
+      - name: Extract the Bun sidecar
         shell: bash
         run: |
-          # The architecture the artifact is built for. macOS publishes two
-          # of them, and electron-builder's file names do not say which one
-          # a disk image is, so the build is told.
-          arch_args=()
+          set -euo pipefail
+          mkdir -p .artifacts/sidecar
+          archive="$(find .artifacts/cli-part -type f \( -name 'coda-*.tar.gz' -o -name 'coda-*.zip' \) | head -n 1)"
+          if [ -z "$archive" ]; then
+            echo "::error::no CLI archive found for ${{ matrix.cli_target }}"
+            find .artifacts/cli-part -maxdepth 4 -type f
+            exit 1
+          fi
+          case "$archive" in
+            *.zip)
+              unzip -q -o "$archive" -d .artifacts/sidecar
+              ;;
+            *)
+              tar -xzf "$archive" -C .artifacts/sidecar
+              ;;
+          esac
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            sidecar="$(find .artifacts/sidecar -type f -name coda.exe | head -n 1)"
+          else
+            sidecar="$(find .artifacts/sidecar -type f -name coda | head -n 1)"
+            chmod +x "$sidecar"
+          fi
+          if [ -z "$sidecar" ] || [ ! -f "$sidecar" ]; then
+            echo "::error::the CLI archive did not carry the coda sidecar binary"
+            exit 1
+          fi
+          sidecar="$(cd "$(dirname "$sidecar")" && pwd)/$(basename "$sidecar")"
+          echo "CODA_SIDECAR_PATH=$sidecar" >> "$GITHUB_ENV"
+          echo "==> Sidecar for ${{ matrix.target }}: $sidecar"
+
+      # Tauri builds the shell with the platform C/C++ toolchain that is
+      # already on the runner (MSVC on Windows, Xcode CLT on macOS, gcc on
+      # Linux), and packages the Bun AOT sidecar staged next to it.
+      - name: Package the desktop app (Tauri + Bun sidecar)
+        shell: bash
+        run: |
+          args=(--target="${{ matrix.target }}" --sidecar="$CODA_SIDECAR_PATH")
           if [ -n "${{ matrix.arch }}" ]; then
-            arch_args=(--arch="${{ matrix.arch }}")
+            args+=(--arch="${{ matrix.arch }}")
           fi
           for attempt in 1 2 3; do
-            if bun run package:desktop -- --target=${{ matrix.target }} "${arch_args[@]}"; then
+            if bun run package:desktop -- "${args[@]}"; then
               exit 0
             fi
             echo "::warning::packaging the desktop app failed (attempt $attempt of 3)"
@@ -342,10 +356,7 @@ jobs:
       # namespace carries a desktop artifact as an AppImage, a Debian package,
       # a disk image, a zip or an exe. The disk image is macOS's install form
       # -- it mounts into a window the user drags the app out of -- and the
-      # Debian package is Linux's install form, so both are release artifacts,
-      # not electron-builder's sidecars. What is still filtered out are the
-      # update manifests and the blockmaps: the install script never asks for
-      # them.
+      # Debian package is Linux's install form.
       - name: Stage the desktop artifacts
         shell: bash
         run: |
