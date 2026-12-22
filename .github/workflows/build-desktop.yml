@@ -78,7 +78,9 @@ jobs:
           - target: linux-arm64
             runner: ubuntu-24.04-arm
           - target: darwin-arm64
-            runner: macos-latest
+            # xcode-27 is the arm64 macOS 27 image; macos-latest (macOS 26
+            # arm64) is subject to long hosted-runner capacity stalls.
+            runner: xcode-27
           - target: darwin-x64
             runner: macos-15-intel
           - target: windows-x64
@@ -229,7 +231,7 @@ jobs:
           - os: macos
             part: macos
             target: mac
-            runner: macos-latest
+            runner: xcode-27
             arch: arm64
             cli_target: darwin-arm64
           # Intel Macs are a real audience: the CLI archive has carried an
