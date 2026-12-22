@@ -113,6 +113,22 @@ jobs:
         with:
           bun-version: 1.5.0
 
+      # The remote-desktop bridge lives in SakerDesk. Each native runner builds
+      # its host-platform binary from the pinned SakerDesk tag (`SAKERDESK_REF`
+      # repository variable) so the CLI archive embeds a working bridge.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+
+      - name: Checkout the SakerDesk source (bridge)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xinggaoya/sakerdesk
+          ref: ${{ vars.SAKERDESK_REF || 'v0.26.0' }}
+          ssh-key: ${{ secrets.SAKERDESK_SOURCE_SSH_KEY }}
+          ssh-known-hosts: ${{ secrets.SAKERDESK_SOURCE_KNOWN_HOSTS }}
+          persist-credentials: false
+          path: sakerdesk
+
       - name: Verify the requested version
         shell: bash
         env:
@@ -153,6 +169,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          SAKERDESK_REPO: ${{ github.workspace }}/sakerdesk
         run: |
           for attempt in 1 2 3; do
             if bun run package:cli -- --platform "$TARGET" --skip-install --skip-build; then
